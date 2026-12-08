@@ -1,0 +1,1015 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: build-pull-request
+  annotations:
+    # Runs on the MR branch while the merge request is open, so a remediation
+    # is verified *before* anyone merges it. build-push-to-main only fires
+    # after the fact.
+    pipelinesascode.tekton.dev/on-event: "[pull_request]"
+    pipelinesascode.tekton.dev/on-target-branch: "[main]"
+    pipelinesascode.tekton.dev/max-keep-runs: "3"
+spec:
+  params:
+    - name: repo-url
+      value: "{{ repo_url }}"
+    - name: revision
+      value: "{{ revision }}"
+    - name: maven-mirror-url
+      value: "{{ maven-mirror-url }}"
+    - name: mr-iid
+      value: "{{ pull_request_number }}"
+    - name: gitlab-api-url
+      value: "{{ repo_url }}"
+    - name: project-path
+      value: "{{ repo_owner }}/{{ repo_name }}"
+    - name: target-branch
+      value: "{{ target_branch }}"
+    - name: build-namespace
+      value: "{{ build-namespace }}"
+  pipelineSpec:
+    params:
+      - name: repo-url
+      - name: revision
+      - name: maven-mirror-url
+      - name: mr-iid
+      - name: gitlab-api-url
+      - name: project-path
+      - name: target-branch
+      - name: build-namespace
+    tasks:
+      - name: fetch-source
+        taskRef:
+          resolver: cluster
+          params:
+            - { name: kind, value: task }
+            - { name: name, value: git-clone }
+            - { name: namespace, value: openshift-pipelines }
+        workspaces:
+          - { name: output, workspace: source }
+          - { name: basic-auth, workspace: git-credentials }
+        params:
+          - { name: URL, value: "$(params.repo-url)" }
+          - { name: REVISION, value: "$(params.revision)" }
+
+      # `verify` runs unit and integration tests and writes the surefire /
+      # failsafe reports that report-validation parses. Allowed to fail so the
+      # MR still gets a table saying what broke, instead of no table at all.
+      - name: run-tests
+        runAfter: [fetch-source]
+        taskRef:
+          resolver: cluster
+          params:
+            - { name: kind, value: task }
+            - { name: name, value: maven }
+            - { name: namespace, value: openshift-pipelines }
+        workspaces:
+          - { name: source, workspace: source }
+          - { name: maven_settings, workspace: maven-settings }
+        params:
+          # makeAggregateBom writes target/bom.json, which report-validation
+          # checks actually lists the remediated coordinate. Running it in the
+          # same invocation reuses the resolved dependency tree.
+          - { name: GOALS, value: ["verify", "org.cyclonedx:cyclonedx-maven-plugin:2.7.11:makeAggregateBom", "--fail-never"] }
+          - { name: MAVEN_MIRROR_URL, value: "$(params.maven-mirror-url)" }
+
+      # Regression: run the same test code again against the target branch's
+      # pom.xml. Only pom.xml is rewound, so a difference in outcomes is
+      # attributable to the dependency version and nothing else. The head
+      # reports are stashed first and restored afterwards, so the Unit and
+      # Integration rows keep reporting the change under review, not the
+      # baseline. Reuses the settings.xml run-tests already generated, and is
+      # allowed to fail: a missing baseline leaves the row honest, not red.
+      - name: baseline-tests
+        runAfter: [run-tests]
+        workspaces:
+          - { name: source, workspace: source }
+        params:
+          - { name: GITLAB_API_URL, value: "$(params.gitlab-api-url)" }
+          - { name: PROJECT_PATH, value: "$(params.project-path)" }
+          - { name: TARGET_BRANCH, value: "$(params.target-branch)" }
+        taskSpec:
+          params:
+            - { name: GITLAB_API_URL }
+            - { name: PROJECT_PATH }
+            - { name: TARGET_BRANCH }
+          workspaces:
+            - name: source
+          steps:
+            - name: baseline
+              image: registry.access.redhat.com/ubi9/openjdk-17:latest
+              workingDir: $(workspaces.source.path)
+              env:
+                - name: GITLAB_TOKEN
+                  valueFrom:
+                    secretKeyRef: { name: gitlab-pac-token, key: token }
+              script: |
+                #!/usr/bin/env bash
+                set -u
+                # Build the baseline in its own copied tree. -D maven.build.directory
+                # does not move project.build.directory, so the baseline run still
+                # wrote into target/ -- owned by the maven task's UID -- and died on
+                # "Operation not permitted" before any test ran. Worse, target/ then
+                # still held the head reports, so comparing them produced a confident
+                # "0 regressions" that measured nothing.
+                BL="$(workspaces.source.path)/baseline-build"
+                rm -rf "$BL" && mkdir -p "$BL"
+                API="$(echo "$(params.GITLAB_API_URL)" | cut -d/ -f1-3)/api/v4"
+                ENC="$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=""))' "$(params.PROJECT_PATH)")"
+                if ! curl -sfk -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+                     "${API}/projects/${ENC}/repository/files/pom.xml/raw?ref=$(params.TARGET_BRANCH)" \
+                     -o "$BL/pom.xml"; then
+                  echo "LW-BASELINE: could not fetch pom.xml from $(params.TARGET_BRANCH); skipping"
+                  exit 0
+                fi
+                if cmp -s "$BL/pom.xml" pom.xml; then
+                  echo "LW-BASELINE: pom.xml matches the target branch; nothing to compare"
+                  rm -rf "$BL"; exit 0
+                fi
+                cp -a src "$BL"/ 2>/dev/null
+                [ -d .mvn ] && cp -a .mvn "$BL"/ 2>/dev/null
+                ( cd "$BL" && mvn -B verify --fail-never \
+                    -s "$(workspaces.source.path)/maven-generate/settings.xml" \
+                    -Dmaven.repo.local="$(workspaces.source.path)/.m2/repository" )
+                n=$(find "$BL/target" -name 'TEST-*.xml' 2>/dev/null | wc -l | tr -d ' ')
+                echo "LW-BASELINE: ${n} baseline test report(s)"
+                # Never fail the pipeline here: a baseline that will not build is
+                # reported as an unmeasurable regression row, not a broken MR.
+                exit 0
+                fi
+                if cmp -s /tmp/pom.baseline pom.xml; then
+                  echo "LW-BASELINE: pom.xml matches the target branch; nothing to compare"
+                  exit 0
+                fi
+                cp pom.xml /tmp/pom.head && cp /tmp/pom.baseline pom.xml
+                mvn -B verify --fail-never -s maven-generate/settings.xml \
+                  -Dmaven.repo.local="$(workspaces.source.path)/.m2/repository" \
+                  -Dmaven.build.directory="$(workspaces.source.path)/target-baseline"
+                rc=$?
+                cp /tmp/pom.head pom.xml
+                n=$(find target-baseline -name 'TEST-*.xml' 2>/dev/null | wc -l | tr -d ' ')
+                echo "LW-BASELINE: mvn rc=${rc}, ${n} baseline test report(s)"
+                # Never fail the pipeline here: a baseline that would not
+                # build is reported as an unmeasurable regression row, not as
+                # a broken merge request.
+                exit 0
+
+      # Fills the Automated Validation table on the merge request opened by the
+      # Lightwell remediation agent. Rewrites only the text between the
+      # lw:validation / lw:action markers, so the Summary and Vulnerability
+      # Details the agent wrote are preserved. A merge request that has no
+      # markers (a human one, say) is left alone.
+      - name: report-validation
+        runAfter: [baseline-tests]
+        taskSpec:
+          params:
+            - { name: MR_IID }
+            - { name: GITLAB_API_URL }
+            - { name: PROJECT_PATH }
+            - { name: MAVEN_MIRROR_URL }
+            - { name: build-namespace }
+          workspaces:
+            - name: source
+          steps:
+            - name: report
+              image: registry.access.redhat.com/ubi9/python-39:latest
+              workingDir: $(workspaces.source.path)
+              env:
+                # Same secret PaC already uses for this repo; the build-setup
+                # Job puts the GitLab root PAT here. No extra plumbing needed.
+                - name: GITLAB_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: gitlab-pac-token
+                      key: token
+              script: |
+                #!/usr/bin/env python3
+                """Parse surefire/failsafe reports and update the MR table."""
+                import glob, hashlib, json, os, re, ssl, sys, urllib.parse, urllib.request
+                import xml.etree.ElementTree as ET
+
+                iid = "$(params.MR_IID)"
+                base = "$(params.GITLAB_API_URL)".split("/")[0:3]
+                api = "/".join(base) + "/api/v4"
+                proj = urllib.parse.quote("$(params.PROJECT_PATH)", safe="")
+                tok = os.environ.get("GITLAB_TOKEN", "")
+                if not tok:
+                    sys.exit("ERROR: gitlab-pac-token secret is empty; cannot update the MR")
+
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+
+                def call(method, path, body=None):
+                    r = urllib.request.Request(
+                        api + path, method=method,
+                        data=json.dumps(body).encode() if body else None)
+                    r.add_header("PRIVATE-TOKEN", tok)
+                    r.add_header("Content-Type", "application/json")
+                    with urllib.request.urlopen(r, context=ctx) as f:
+                        return json.loads(f.read().decode() or "{}")
+
+                def tally(pattern):
+                    """Sum tests/failures/errors/skipped across report XMLs."""
+                    t = f = e = s = 0
+                    found = False
+                    for p in glob.glob(pattern, recursive=True):
+                        # baseline-build/ holds the pre-bump run that
+                        # baseline-tests produced. It must not be counted here
+                        # or every total doubles and the rows describe the two
+                        # builds added together instead of the change itself.
+                        if "baseline-build" in p.split(os.sep):
+                            continue
+                        try:
+                            root = ET.parse(p).getroot()
+                        except ET.ParseError:
+                            continue
+                        found = True
+                        t += int(root.get("tests", 0))
+                        f += int(root.get("failures", 0))
+                        e += int(root.get("errors", 0))
+                        s += int(root.get("skipped", 0))
+                    return (t, f, e, s) if found else None
+
+                unit = tally("**/target/surefire-reports/TEST-*.xml")
+                integ = tally("**/target/failsafe-reports/TEST-*.xml")
+
+                def collect_failures(pattern, limit=8):
+                    """Exact Failsafe/Surefire failure/error details for adapt-plan issues."""
+                    out = []
+                    for p in glob.glob(pattern, recursive=True):
+                        if "baseline-build" in p.split(os.sep):
+                            continue
+                        try:
+                            root = ET.parse(p).getroot()
+                        except ET.ParseError:
+                            continue
+                        for case in root.iter("testcase"):
+                            node = case.find("failure")
+                            kind = "failure"
+                            if node is None:
+                                node = case.find("error")
+                                kind = "error"
+                            if node is None:
+                                continue
+                            out.append({
+                                "classname": case.get("classname") or "",
+                                "name": case.get("name") or "",
+                                "type": kind,
+                                "message": (node.get("message") or "")[:800],
+                                "stacktrace": ((node.text or "").strip())[:6000],
+                                "report": p,
+                            })
+                            if len(out) >= limit:
+                                return out
+                    return out
+
+                test_failures = (
+                    collect_failures("**/target/failsafe-reports/TEST-*.xml")
+                    + collect_failures("**/target/surefire-reports/TEST-*.xml")
+                )[:8]
+
+                def row(res, label):
+                    if res is None:
+                        return None  # not run — leave Pending rather than guess
+                    t, f, e, s = res
+                    bad = f + e
+                    return {
+                        "status": "passed" if bad == 0 else "failed",
+                        "details": f"{t - bad}/{t} {label} passed ({f} failures, {e} errors, {s} skipped)",
+                    }
+
+                results = {}
+                for key, res, label in (("unit_tests", unit, "tests"),
+                                        ("integration_tests", integ, "tests")):
+                    r = row(res, label)
+                    if r:
+                        results[key] = r
+                if test_failures and results.get("integration_tests", {}).get("status") == "failed":
+                    first = test_failures[0]
+                    results["integration_tests"]["failure"] = {
+                        "classname": first.get("classname"),
+                        "name": first.get("name"),
+                        "message": first.get("message"),
+                    }
+
+                # ---- checks that need the remediated coordinate ------------
+                # Read it back out of the MR body's handoff block rather than
+                # re-deriving it: that is what the agent actually bumped.
+                mirror = "$(params.MAVEN_MIRROR_URL)".rstrip("/")
+                nexus = mirror.split("/repository/")[0].rstrip("/")
+                LW_REPO = "lightwell-remediated"
+
+                def fetch(url, binary=False):
+                    with urllib.request.urlopen(url, context=ctx, timeout=60) as f:
+                        return f.read() if binary else f.read().decode("utf-8", "replace")
+
+                def norm_lic(names):
+                    """Compare licences by meaning, not by phrasing.
+
+                    h2 1.4.200 declares one licence called "MPL 2.0 or EPL 1.0";
+                    2.2.224 splits the same thing in two. Reporting that as a
+                    licence change would be a false alarm.
+                    """
+                    out = set()
+                    for n in names or []:
+                        for part in re.split(r"\s+or\s+|\s*/\s*|\s*,\s*", n, flags=re.I):
+                            part = part.strip().rstrip(".")
+                            if part:
+                                out.add(part.upper())
+                    return out
+
+                def licences(pom):
+                    try:
+                        root = ET.fromstring(pom)
+                    except ET.ParseError:
+                        return None
+                    ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+                    names = [e.text.strip() for e in root.findall(".//m:licenses/m:license/m:name", ns) if e.text]
+                    if not names:
+                        names = [e.text.strip() for e in root.findall(".//licenses/license/name") if e.text]
+                    return names
+
+                def parent_of(pom):
+                    """The <parent> coordinate of a POM, if it declares one."""
+                    try:
+                        root = ET.fromstring(pom)
+                    except ET.ParseError:
+                        return None
+                    ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+                    # `find(...) or find(...)` is wrong: an Element with no children is falsy.
+                    p = root.find("m:parent", ns)
+                    if p is None:
+                        p = root.find("parent")
+                    if p is None:
+                        return None
+                    vals = []
+                    for tag in ("groupId", "artifactId", "version"):
+                        e = p.find("m:" + tag, ns)
+                        if e is None:
+                            e = p.find(tag)
+                        if e is None or not (e.text or "").strip():
+                            return None
+                        vals.append(e.text.strip())
+                    return vals
+
+                def licences_for(bases, group, artifact, version, depth=4):
+                    """Licences for a coordinate, following <parent> the way Maven does.
+
+                    Most artifacts declare no <licenses> of their own. commons-text inherits
+                    Apache-2.0 from commons-parent -> org.apache:apache, so reading only its
+                    own POM found nothing and left this row Pending for the one dependency
+                    the lab is built around. h2 was unaffected because it declares its
+                    licences inline, which is why the bug looked intermittent.
+
+                    Returns None only when nothing in the chain could be fetched at all.
+                    """
+                    g, a, v = group, artifact, version
+                    for hop in range(depth):
+                        pom = None
+                        for b in bases:
+                            try:
+                                pom = fetch("%s/%s/%s/%s/%s-%s.pom" % (b, g.replace(".", "/"), a, v, a, v))
+                                break
+                            except Exception:
+                                continue
+                        if pom is None:
+                            return None if hop == 0 else []
+                        names = licences(pom)
+                        if names:
+                            return names
+                        nxt = parent_of(pom)
+                        if not nxt:
+                            return []
+                        g, a, v = nxt
+                    return []
+
+                def coords(desc):
+                    m = re.search(r"```json\n(.*?)\n```", desc, re.S)
+                    if not m:
+                        return None
+                    try:
+                        h = json.loads(m.group(1))
+                    except Exception:
+                        return None
+                    art = h.get("artifact_id") or ""
+                    if ":" not in art:
+                        return None
+                    g, a = art.split(":", 1)
+                    return g, a, h.get("new_version"), h.get("old_version")
+
+                mr = call("GET", f"/projects/{proj}/merge_requests/{iid}")
+                # AO merges auto_approve apps as soon as its in-loop Verifier
+                # returns (ADR-025/026), which can happen while this pipeline
+                # is still running mvn. Writing a validation table onto an
+                # already-merged MR is noise, so stop.
+                if mr.get("state") != "opened":
+                    print(f"MR !{iid} is {mr.get('state')}; nothing to update.")
+                    sys.exit(0)
+                desc = mr.get("description") or ""
+                VS, VE = "<!-- lw:validation:start -->", "<!-- lw:validation:end -->"
+                AS_, AE = "<!-- lw:action:start -->", "<!-- lw:action:end -->"
+                if VS not in desc:
+                    print("MR has no Lightwell validation block; nothing to update.")
+                    sys.exit(0)
+
+                # ADR-077: factory URL on every Lightwell MR (status + description).
+                # Eager DevWorkspace stays ADR-072-only (adapt re-fail below).
+                branch = mr.get("source_branch") or ""
+                sha = mr.get("sha") or ""
+                project_path = "$(params.PROJECT_PATH)"
+                gitlab_web = "/".join("$(params.GITLAB_API_URL)".split("/")[0:3])
+                factory_base = ""
+                build_ns_early = """$(params.build-namespace)"""
+                if not build_ns_early or build_ns_early.startswith("$("):
+                    build_ns_early = os.environ.get("BUILD_NAMESPACE") or ""
+                factory = ""
+                try:
+                    token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+                    ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+                    ns_path = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+                    with open(token_path) as tf:
+                        satoken = tf.read().strip()
+                    with open(ns_path) as nf:
+                        my_ns = nf.read().strip()
+                    target_ns = build_ns_early if build_ns_early and "unknown" not in build_ns_early else my_ns
+                    host = os.environ.get("KUBERNETES_SERVICE_HOST")
+                    port = os.environ.get("KUBERNETES_SERVICE_PORT_HTTPS") or os.environ.get("KUBERNETES_SERVICE_PORT") or "443"
+                    ctx_k8s = ssl.create_default_context(cafile=ca_path)
+                    req = urllib.request.Request(
+                        f"https://{host}:{port}/api/v1/namespaces/{target_ns}/configmaps/adapt-plan-devspaces",
+                        headers={"Authorization": f"Bearer {satoken}", "Accept": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, context=ctx_k8s, timeout=15) as resp:
+                        cm = json.loads(resp.read().decode() or "{}")
+                    data = cm.get("data") or {}
+                    factory_base = data.get("FACTORY_BASE") or factory_base
+                    gitlab_web = data.get("GITLAB_WEB") or gitlab_web
+                    # workspace_name read later from data
+                except Exception as exc:
+                    print(f"WARN: factory ConfigMap lookup: {exc}", file=sys.stderr)
+                if not factory_base:
+                    guid_guess = (build_ns_early or "").replace("build-", "", 1) or "unknown"
+                    factory_base = f"https://devspaces.{guid_guess}"
+                workspace_name = ((data.get("WORKSPACE_NAME") if "data" in locals() else None) or "acme-labs")
+                app_name = project_path.strip("/").split("/")[-1] if project_path else "benefits-mgmt-app"
+                ds_ns = ((data.get("DEVSPACES_NS") if "data" in locals() else None) or "")
+                if not ds_ns and project_path:
+                    grp = project_path.strip("/").split("/")[0]
+                    if grp.startswith("acme-") and len(grp) > 5:
+                        ds_ns = f"devspaces-{grp[5:]}"
+                guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
+                if factory_base and ds_ns and workspace_name:
+                    guid = ""
+                if ds_ns.startswith("user-") and ds_ns.endswith("-devspaces"):
+                    guid = ds_ns[len("user-"):-len("-devspaces")]
+                elif ds_ns.startswith("devspaces-"):
+                    guid = ds_ns[len("devspaces-"):]
+                if not guid and project_path:
+                    grp = project_path.strip("/").split("/")[0]
+                    if grp.startswith("acme-") and len(grp) > 5:
+                        guid = grp[5:]
+                factory = f"{factory_base.rstrip('/')}/user-{guid}/{workspace_name}/3100/" if guid else ""
+                if factory:
+                    marker = "## Open in Dev Spaces"
+                    if marker not in desc:
+                        desc = desc.rstrip() + (
+                            f"\n\n{marker}\n\n"
+                            f"[Open the pre-warmed Acme workspace]({factory})\n\n"
+                            "Workspace already has all three Acme apps on `main` "
+                            "(Java/Maven + OpenCode).\n\n"
+                            "After it opens, checkout this MR branch:\n\n"
+                            "```bash\n"
+                            f"cd /projects/{app_name} && git fetch origin && git checkout {branch}\n"
+                            "```\n"
+                        )
+                        try:
+                            call("PUT", f"/projects/{proj}/merge_requests/{iid}", {"description": desc})
+                            print(f"Added Dev Spaces existing-workspace link to MR !{iid}")
+                        except Exception as exc:
+                            print(f"WARN: could not add factory section: {exc}", file=sys.stderr)
+                    if sha:
+                        try:
+                            call("POST", f"/projects/{proj}/statuses/{sha}", {
+                                "state": "success",
+                                "name": "devspaces/open",
+                                "description": "Open pre-warmed Acme workspace",
+                                "target_url": factory,
+                            })
+                            print(f"Posted commit status devspaces/open for {sha[:12]}")
+                        except Exception as exc:
+                            print(f"WARN: commit status failed: {exc}", file=sys.stderr)
+                gav = coords(desc)
+                if gav:
+                    group, artifact, new_v, old_v = gav
+                    jar_rel = f"{group.replace('.','/')}/{artifact}/{new_v}/{artifact}-{new_v}.jar"
+
+                    # Integrity, not signature. The tenant mirror publishes
+                    # jar/pom/metadata with no detached GPG signature, so there
+                    # is nothing to verify cryptographically -- say so rather
+                    # than implying one was checked. The checksum comes from the
+                    # REST assets API: Nexus does not write .sha1 siblings for
+                    # artifacts uploaded by raw PUT.
+                    try:
+                        q = (f"{nexus}/service/rest/v1/search/assets?repository={LW_REPO}"
+                             f"&maven.groupId={group}&maven.artifactId={artifact}&maven.extension=jar")
+                        items = json.loads(fetch(q)).get("items", [])
+                        asset = next((i for i in items
+                                      if i.get("path", "").endswith(jar_rel)), None)
+                        if asset is None:
+                            results["signature"] = {"status": "failed",
+                                "details": f"Nexus holds no {artifact} {new_v} in {LW_REPO}"}
+                        else:
+                            rec = asset.get("checksum") or {}
+                            blob = fetch(f"{nexus}/repository/{LW_REPO}/{jar_rel}", binary=True)
+                            got256 = hashlib.sha256(blob).hexdigest()
+                            got1 = hashlib.sha1(blob).hexdigest()
+                            if rec.get("sha256") and rec["sha256"] != got256:
+                                results["signature"] = {"status": "failed",
+                                    "details": f"SHA-256 mismatch against Nexus ({rec['sha256'][:16]}... vs {got256[:16]}...)"}
+                            elif rec.get("sha1") and rec["sha1"] != got1:
+                                results["signature"] = {"status": "failed",
+                                    "details": f"SHA-1 mismatch against Nexus ({rec['sha1'][:16]}... vs {got1[:16]}...)"}
+                            elif rec:
+                                results["signature"] = {"status": "passed",
+                                    "details": f"Artifact integrity verified against Nexus (SHA-256 {got256[:16]}...)"}
+                    except Exception as exc:
+                        results["signature"] = {"status": "failed",
+                            "details": f"could not verify the artifact against Nexus: {exc}"}
+
+                    # Regression: the same test code against the target branch's
+                    # pom, run by baseline-tests into baseline-build/. Comparing
+                    # per-test outcomes rather than totals means a test that
+                    # was already red before the bump is not blamed on it.
+                    def outcomes(root):
+                        files = glob.glob(os.path.join(root, "**", "TEST-*.xml"), recursive=True)
+                        if not files:
+                            return None
+                        got = {}
+                        for f in files:
+                            try:
+                                r = ET.parse(f).getroot()
+                            except ET.ParseError:
+                                continue
+                            for tc in r.iter("testcase"):
+                                nm = "%s.%s" % (tc.get("classname", "?"), tc.get("name", "?"))
+                                res = "passed"
+                                for ch in tc:
+                                    tag = ch.tag.lower()
+                                    if tag in ("failure", "error"):
+                                        res = tag
+                                        break
+                                    if tag == "skipped":
+                                        res = "skipped"
+                                got[nm] = res
+                        return got
+
+                    base_out, head_out = outcomes("baseline-build/target"), outcomes("target")
+                    if head_out is None:
+                        pass  # no tests ran at all; the test rows already say so
+                    elif base_out is None:
+                        results["regression"] = {"status": "warning",
+                            "details": f"{len(head_out)} tests ran against the remediated build, "
+                                       "but no baseline was produced, so no behavioural "
+                                       "comparison was possible"}
+                    else:
+                        broke = sorted(n for n in base_out
+                                       if base_out[n] == "passed" and head_out.get(n) in ("failure", "error"))
+                        gone = sorted(set(base_out) - set(head_out))
+                        fixed = sorted(n for n in base_out
+                                       if base_out[n] in ("failure", "error") and head_out.get(n) == "passed")
+                        if broke:
+                            shown = ", ".join(broke[:3]) + (f" and {len(broke) - 3} more" if len(broke) > 3 else "")
+                            results["regression"] = {"status": "failed",
+                                "details": f"{len(broke)} test(s) pass on the base branch and fail "
+                                           f"with this change: {shown}"}
+                        elif gone:
+                            shown = ", ".join(gone[:3]) + (f" and {len(gone) - 3} more" if len(gone) > 3 else "")
+                            results["regression"] = {"status": "warning",
+                                "details": f"{len(gone)} test(s) present on the base branch no "
+                                           f"longer run: {shown}"}
+                        else:
+                            det = f"behavioural diff: 0 regressions across {len(head_out)} tests"
+                            if fixed:
+                                det += f"; {len(fixed)} previously failing test(s) now pass"
+                            results["regression"] = {"status": "passed", "details": det}
+
+                    # Licence: compare what the base version declares with what
+                    # the remediated build declares. A rebuild must not change it.
+                    try:
+                        # Parent POMs are never republished, so the remediated
+                        # build falls back to the mirror as it walks upward.
+                        # The baseline is whatever the pom had before, which
+                        # after the first remediation is itself an .rhlw
+                        # version living only in the hosted repo -- so search
+                        # both, or every second bump reports "baseline
+                        # declared none" and passes for the wrong reason.
+                        lo = licences_for([mirror, f"{nexus}/repository/{LW_REPO}"],
+                                          group, artifact, old_v)
+                        ln = licences_for([f"{nexus}/repository/{LW_REPO}", mirror],
+                                          group, artifact, new_v)
+                        # Always write a result. The old guard skipped the row
+                        # whenever both sides were empty, which is exactly the
+                        # inherited-licence case, and left it Pending forever.
+                        if ln is None:
+                            results["license"] = {"status": "failed",
+                                "details": f"could not read the POM for {artifact} {new_v}"}
+                        elif not ln and not lo:
+                            results["license"] = {"status": "warning",
+                                "details": "neither version declares a licence anywhere in its parent chain"}
+                        elif not ln:
+                            results["license"] = {"status": "warning",
+                                "details": f"the remediated POM declares no licence (was {', '.join(lo)})"}
+                        elif lo is None:
+                            results["license"] = {"status": "passed",
+                                "details": f"{', '.join(ln)}; baseline {old_v} could not be "
+                                           "retrieved, so no change could be detected"}
+                        elif not lo:
+                            results["license"] = {"status": "passed",
+                                "details": f"{', '.join(ln)} (baseline declared none)"}
+                        elif norm_lic(lo) == norm_lic(ln):
+                            results["license"] = {"status": "passed",
+                                "details": f"{', '.join(ln)} (unchanged)"}
+                        else:
+                            results["license"] = {"status": "warning",
+                                "details": f"licence changed: {', '.join(lo) or 'none'} -> {', '.join(ln)}"}
+                    except Exception as exc:
+                        results["license"] = {"status": "failed",
+                            "details": f"could not compare licences: {exc}"}
+
+                    # SBOM: the remediated coordinate must actually appear in
+                    # the generated bill of materials at the bumped version.
+                    sbom_path = next((p for p in (
+                        os.path.join(os.getcwd(), "target", "bom.json"),
+                        os.path.join(os.getcwd(), "target", "sbom-cyclonedx.json"))
+                        if os.path.exists(p)), None)
+                    if sbom_path:
+                        try:
+                            doc = json.load(open(sbom_path))
+                            comps = doc.get("components") or []
+                            hit = [c for c in comps if c.get("name") == artifact]
+                            if any(c.get("version") == new_v for c in hit):
+                                results["sbom_integrity"] = {"status": "passed",
+                                    "details": f"CycloneDX {doc.get('specVersion','?')} lists {artifact} {new_v} ({len(comps)} components)"}
+                            elif hit:
+                                results["sbom_integrity"] = {"status": "failed",
+                                    "details": f"SBOM lists {artifact} {', '.join(sorted({c.get('version','?') for c in hit}))}, expected {new_v}"}
+                            else:
+                                results["sbom_integrity"] = {"status": "failed",
+                                    "details": f"SBOM does not list {artifact} ({len(comps)} components)"}
+                        except Exception as exc:
+                            results["sbom_integrity"] = {"status": "failed",
+                                "details": f"SBOM is unreadable: {exc}"}
+
+                    # The build resolved and compiled against the bumped
+                    # coordinate -- stronger than "mvn exited 0".
+                    if (unit is not None or integ is not None):
+                        try:
+                            pom_txt = open("pom.xml").read()
+                            if re.search(r"<artifactId>\s*%s\s*</artifactId>\s*<version>\s*%s\s*</version>"
+                                         % (re.escape(artifact), re.escape(new_v)), pom_txt, re.S):
+                                results["dependency_compat"] = {"status": "passed",
+                                    "details": f"Compiles and resolves against {group}:{artifact}:{new_v}"}
+                            else:
+                                results["dependency_compat"] = {"status": "failed",
+                                    "details": f"pom.xml does not declare {artifact} {new_v} after the bump"}
+                        except OSError:
+                            pass
+                else:
+                    print("No handoff coordinates in the MR body; "
+                          "artifact-level checks stay Pending.")
+
+                print("results:", json.dumps(results, indent=2))
+
+                CHECKS = [("risk_class", "Acme Inc. Risk Class"),
+                          ("signature", "Binary signature verification"),
+                          ("sbom_integrity", "SBOM integrity"),
+                          ("unit_tests", "Unit tests"),
+                          ("integration_tests", "Integration tests"),
+                          ("dependency_compat", "Dependency compatibility"),
+                          ("regression", "Regression scan"),
+                          ("license", "License compliance")]
+                ICON = {"passed": "✅ Passed", "failed": "❌ Failed",
+                        "pending": "⏳ Pending", "skipped": "⏭️ Skipped"}
+
+                # Keep the existing risk row: it came from the chart, not from us.
+                risk_row = next((l for l in desc.splitlines()
+                                 if l.startswith("| Acme Inc. Risk Class |")), None)
+                risk_class = ""
+                if risk_row:
+                    cells = [c.strip() for c in risk_row.split("|")]
+                    if len(cells) >= 3:
+                        risk_class = cells[2].split()[-1]
+
+                rows = ["| Check | Status | Details |", "|---|---|---|"]
+                for key, label in CHECKS:
+                    if key == "risk_class":
+                        rows.append(risk_row or f"| {label} | ⚪ NONE | No risk classification recorded |")
+                        continue
+                    r = results.get(key) or {}
+                    rows.append(f"| {label} | {ICON.get(r.get('status'), ICON['pending'])} | "
+                                f"{r.get('details') or 'Awaiting verification'} |")
+
+                failed = [lab for k, lab in CHECKS
+                          if (results.get(k) or {}).get("status") == "failed"]
+                if failed:
+                    action = ("> ❌ **Do not merge — automated validation failed.**\n>\n"
+                              f"> Failing checks: {', '.join(failed)}.")
+                elif risk_class in ("HIGH", "CRITICAL"):
+                    action = ("> 🔍 **Requires human review before merge.**\n>\n"
+                              "> A security or DevSecOps engineer should review the patch diff. "
+                              f"Risk class **{risk_class}** requires review regardless of automated results.")
+                else:
+                    action = ("> ✅ **Safe to merge.**\n>\n"
+                              "> All automated checks passed and the application is not in a "
+                              "review-required risk class.")
+
+                def splice(text, start, end, body):
+                    a, b = text.find(start), text.find(end)
+                    if a == -1 or b == -1 or b < a:
+                        return text
+                    return text[:a + len(start)] + "\n" + body + "\n" + text[b:]
+
+                desc = splice(desc, VS, VE, "\n".join(rows))
+                desc = splice(desc, AS_, AE, action)
+                call("PUT", f"/projects/{proj}/merge_requests/{iid}", {"description": desc})
+                print(f"Updated MR !{iid}: {sorted(results)}")
+
+                # Gate the merge on the table, not merely on the build. GitLab
+                # can only see whether this pipeline succeeded, so the pipeline
+                # has to go red when a row is not green -- otherwise
+                # only_allow_merge_if_pipeline_succeeds happily releases a merge
+                # request whose checks still say Pending.
+                #
+                # Deliberately strict: warning and pending block too. Both mean
+                # "not established", and the point of the gate is that a green
+                # table is the only thing that opens the button. risk_class is
+                # excluded because it reports a classification, not a check.
+                not_green = [(lab, (results.get(k) or {}).get("status") or "pending")
+                             for k, lab in CHECKS
+                             if k != "risk_class"
+                             and (results.get(k) or {}).get("status") != "passed"]
+                if not_green:
+                    # ADR-070/071: first failure → MODE=plan (issue only).
+                    # Adapt fix MR still red → Dev Spaces workspace + issue comment.
+                    # This build-pull-request still exits Failed so merge stays blocked.
+                    import datetime as _dt, uuid as _uuid, subprocess
+                    run_name = os.environ.get("PIPELINERUN") or "build-pull-request"
+                    build_ns = """$(params.build-namespace)"""
+                    if not build_ns or build_ns.startswith("$("):
+                        build_ns = os.environ.get("BUILD_NAMESPACE") or "build-unknown"
+                    project_path = "$(params.PROJECT_PATH)"
+                    marker = f"lightwell-adapt:{project_path}:{iid}:{run_name}"
+                    dep = None
+                    cve_id = ""
+                    try:
+                        g = coords(desc)
+                        if g:
+                            dep = {"group": g[0], "artifact": g[1], "version": g[2], "previous": g[3]}
+                    except Exception:
+                        pass
+                    try:
+                        m_cve = re.search(r"CVE-\d{4}-\d+", (desc or "") + " " + (mr.get("title") or ""), re.I)
+                        if m_cve:
+                            cve_id = m_cve.group(0).upper()
+                    except Exception:
+                        pass
+                    bundle = {
+                        "project_path": project_path,
+                        "mr_iid": int(iid) if str(iid).isdigit() else iid,
+                        "pipeline_run": run_name,
+                        "failing": [{"check": lab, "status": st} for lab, st in not_green],
+                        "results": results,
+                        "test_failures": test_failures,
+                        "dependency": dep,
+                        "cve_id": cve_id,
+                        "marker": marker,
+                        "generated_at": _dt.datetime.utcnow().isoformat() + "Z",
+                    }
+                    bundle_path = os.path.join(os.getcwd(), "lightwell-failure-bundle.json")
+                    with open(bundle_path, "w", encoding="utf-8") as bf:
+                        json.dump(bundle, bf, indent=2)
+                    print("Wrote", bundle_path)
+
+                    branch = ""
+                    try:
+                        subprocess.run(["git", "config", "--global", "--add", "safe.directory", os.getcwd()], check=False)
+                        branch = subprocess.check_output(
+                            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                            cwd=os.getcwd(), text=True).strip()
+                    except Exception:
+                        branch = ""
+                    is_adapt_fix = branch.startswith("lightwell/adapt-")
+                    # One-MR flow (ADR-082): after apply, adapts land on the Renovate
+                    # branch. Detect re-failure via plan issue labeled applied for this MR.
+                    issue_iid = None
+                    if not is_adapt_fix and str(iid).isdigit():
+                        try:
+                            issues = call(
+                                "GET",
+                                f"/projects/{proj}/issues?labels=lightwell-adapt-applied&state=all&per_page=50",
+                            )
+                            for iss in issues or []:
+                                body = iss.get("description") or ""
+                                if (
+                                    f"lightwell-adapt:{project_path}:{iid}:" in body
+                                    or f"Merge request:** !{iid}" in body
+                                    or f"Merge request: !{iid}" in body
+                                ):
+                                    is_adapt_fix = True
+                                    issue_iid = str(iss.get("iid") or "")
+                                    print(f"Re-failure after adapt on MR !{iid} (issue !{issue_iid})")
+                                    break
+                        except Exception as exc:
+                            print(f"WARN: adapt-applied issue lookup failed: {exc}", file=sys.stderr)
+
+                    token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+                    ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+                    ns_path = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+                    try:
+                        with open(token_path) as tf:
+                            satoken = tf.read().strip()
+                        with open(ns_path) as nf:
+                            my_ns = nf.read().strip()
+                        target_ns = build_ns if build_ns and "unknown" not in build_ns else my_ns
+                        host = os.environ.get("KUBERNETES_SERVICE_HOST")
+                        port = os.environ.get("KUBERNETES_SERVICE_PORT_HTTPS") or os.environ.get("KUBERNETES_SERVICE_PORT") or "443"
+                        ctx_k8s = ssl.create_default_context(cafile=ca_path)
+
+                        def k8s(method, api_path, payload=None):
+                            req = urllib.request.Request(
+                                f"https://{host}:{port}{api_path}",
+                                method=method,
+                                data=(json.dumps(payload).encode() if payload is not None else None),
+                                headers={
+                                    "Authorization": f"Bearer {satoken}",
+                                    "Content-Type": "application/json",
+                                    "Accept": "application/json",
+                                },
+                            )
+                            with urllib.request.urlopen(req, context=ctx_k8s, timeout=30) as resp:
+                                raw = resp.read().decode() or "{}"
+                                return json.loads(raw)
+
+                        if is_adapt_fix:
+                            # Second failure: open Dev Spaces workspace + comment on issue.
+                            guid = target_ns.replace("build-", "", 1) if target_ns.startswith("build-") else "unknown"
+                            ds_ns = f"devspaces-{guid}"
+                            cm = {}
+                            try:
+                                cm = k8s("GET", f"/api/v1/namespaces/{target_ns}/configmaps/adapt-plan-devspaces")
+                            except Exception as exc:
+                                print(f"WARN: adapt-plan-devspaces ConfigMap: {exc}", file=sys.stderr)
+                            ds_ns = (cm.get("data") or {}).get("DEVSPACES_NS") or ds_ns
+                            factory_base = (cm.get("data") or {}).get("FACTORY_BASE") or f"https://devspaces.{guid}"
+                            # Prefer issue from adapt-applied lookup; else Closes #N (legacy two-MR).
+                            if not issue_iid:
+                                m = re.search(r"(?i)closes\s+#(\d+)", desc or "")
+                                if m:
+                                    issue_iid = m.group(1)
+                            repo_url = "$(params.GITLAB_API_URL)"
+                            if repo_url.endswith(".git"):
+                                clone = repo_url
+                            else:
+                                clone = repo_url.rstrip("/") + ".git"
+                            ws_name = ("adapt-" + (issue_iid or str(iid)) + "-" + _uuid.uuid4().hex[:6]).lower()[:63]
+                            dw = {
+                                "apiVersion": "workspace.devfile.io/v1alpha2",
+                                "kind": "DevWorkspace",
+                                "metadata": {
+                                    "name": ws_name,
+                                    "namespace": ds_ns,
+                                    "labels": {
+                                        "app": "adapt-plan",
+                                        "lightwell.mr": str(iid),
+                                        "lightwell.issue": str(issue_iid or ""),
+                                    },
+                                },
+                                "spec": {
+                                    "started": True,
+                                    "routingClass": "che",
+                                    "template": {
+                                        "projects": [{
+                                            "name": "app",
+                                            "git": {
+                                                "remotes": {"origin": clone},
+                                                "checkoutFrom": {"revision": branch or "main"},
+                                            },
+                                        }],
+                                        "components": [{
+                                            "name": "tools",
+                                            "container": {
+                                                "image": "quay.io/devfile/universal-developer-image:ubi8-latest",
+                                                "memoryLimit": "4Gi",
+                                                "memoryRequest": "2Gi",
+                                                "cpuLimit": "2000m",
+                                                "cpuRequest": "500m",
+                                                "mountSources": True,
+                                                "env": [
+                                                    {"name": "HOME", "value": "/home/user"},
+                                                ],
+                                            },
+                                        }],
+                                    },
+                                },
+                            }
+                            try:
+                                k8s("POST", f"/apis/workspace.devfile.io/v1alpha2/namespaces/{ds_ns}/devworkspaces", dw)
+                                print(f"Created DevWorkspace/{ws_name} in {ds_ns}")
+                            except Exception as exc:
+                                print(f"WARN: DevWorkspace create failed: {exc}", file=sys.stderr)
+                            repo_path = "$(params.PROJECT_PATH)"
+                            gitlab_web = (cm.get("data") or {}).get("GITLAB_WEB") or "/".join(clone.split("/")[:3])
+                            ws_existing = (cm.get("data") or {}).get("WORKSPACE_NAME") or "acme-labs"
+                            app_name = repo_path.strip("/").split("/")[-1]
+                            ds_ns = (cm.get("data") or {}).get("DEVSPACES_NS") or ""
+                            if not ds_ns:
+                                grp = (repo_path or "").strip("/").split("/")[0]
+                                if grp.startswith("acme-") and len(grp) > 5:
+                                    ds_ns = f"devspaces-{grp[5:]}"
+                            guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
+                            factory = (
+                                (
+                                f"{factory_base.rstrip('/')}/user-{(ds_ns[len('user-'):-len('-devspaces')] if ds_ns.startswith('user-') and ds_ns.endswith('-devspaces') else (ds_ns[len('devspaces-'):] if ds_ns.startswith('devspaces-') else ''))}/{ws_existing}/3100/"
+                                if ds_ns else ""
+                            )
+                                if ds_ns else ""
+                            )
+                            note = (
+                                "## Dev Spaces workspace\n\n"
+                                "Adapt-plan implementation still failed automated checks.\n\n"
+                                f"[Open the pre-warmed Acme workspace]({factory})\n\n"
+                                f"Then: `cd /projects/{app_name} && git fetch origin && git checkout {branch}`\n\n"
+                                f"Optional escalated workspace: `{ds_ns}/{ws_name}` (ADR-072).\n"
+                            )
+                            if issue_iid:
+                                try:
+                                    call("POST", f"/projects/{proj}/issues/{issue_iid}/notes", {"body": note})
+                                    print(f"Commented Dev Spaces link on issue !{issue_iid}")
+                                except Exception as exc:
+                                    print(f"WARN: issue note failed: {exc}", file=sys.stderr)
+                            else:
+                                try:
+                                    call("POST", f"/projects/{proj}/merge_requests/{iid}/notes", {"body": note})
+                                    print(f"Commented Dev Spaces link on MR !{iid}")
+                                except Exception as exc:
+                                    print(f"WARN: MR note failed: {exc}", file=sys.stderr)
+                        else:
+                            # First failure: plan-only adapt-plan PipelineRun.
+                            run_id = f"{iid}-{_uuid.uuid4().hex[:8]}"
+                            pr_name = ("adapt-" + run_id).lower()[:63].strip("-")
+                            body = {
+                                "apiVersion": "tekton.dev/v1",
+                                "kind": "PipelineRun",
+                                "metadata": {
+                                    "name": pr_name,
+                                    "namespace": target_ns,
+                                    "labels": {
+                                        "app": "adapt-plan",
+                                        "lightwell.flow": "adapt-plan",
+                                        "lightwell.adapt-mode": "plan",
+                                    },
+                                },
+                                "spec": {
+                                    "pipelineRef": {"name": "adapt-plan"},
+                                    "params": [
+                                        {"name": "bundle-json", "value": json.dumps(bundle)},
+                                        {"name": "run-id", "value": run_id},
+                                        {"name": "mode", "value": "plan"},
+                                    ],
+                                    "taskRunTemplate": {
+                                        "serviceAccountName": "pipeline",
+                                    },
+                                },
+                            }
+                            created = k8s("POST", f"/apis/tekton.dev/v1/namespaces/{target_ns}/pipelineruns", body)
+                            print(f"Kicked off adapt-plan MODE=plan PipelineRun {created.get('metadata',{}).get('name')} in {target_ns}")
+                    except Exception as exc:
+                        print(f"WARN: adapt-plan / Dev Spaces kickoff failed: {exc}", file=sys.stderr)
+
+                    sys.exit("Automated validation is not green: "
+                             + "; ".join(f"{lab} is {st}" for lab, st in not_green))
+                print("All automated checks passed; the merge request is clear to merge.")
+        workspaces:
+          - { name: source, workspace: source }
+        params:
+          - { name: MR_IID, value: "$(params.mr-iid)" }
+          - { name: GITLAB_API_URL, value: "$(params.gitlab-api-url)" }
+          - { name: PROJECT_PATH, value: "$(params.project-path)" }
+          - { name: MAVEN_MIRROR_URL, value: "$(params.maven-mirror-url)" }
+          - { name: build-namespace, value: "$(params.build-namespace)" }
+    workspaces:
+      - name: source
+      - name: git-credentials
+      - name: maven-settings
+  workspaces:
+    - name: source
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources: { requests: { storage: 2Gi } }
+    - name: git-credentials
+      secret:
+        secretName: "{{ git_auth_secret }}"
+    - name: maven-settings
+      emptyDir: {}

@@ -1,0 +1,3 @@
+{
+  "extends": ["github>lightwell-experience/renovate-config:java-remediated"]
+}

@@ -1,0 +1,6 @@
+{
+  "remediation_owner": "platform",
+  "approval": "auto_approve",
+  "riskClass": "LOW",
+  "riskRationale": "Internal audit logging service with no external-facing APIs"
+}
