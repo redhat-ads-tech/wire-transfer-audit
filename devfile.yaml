@@ -1,0 +1,61 @@
+schemaVersion: 2.2.0
+metadata:
+  name: acme-java-opencode
+  displayName: Acme Java + OpenCode
+  description: Java/Maven toolchain with OpenCode wired to the tenant LiteLLM gateway
+attributes:
+  controller.devfile.io/storage-type: per-user
+components:
+  - name: tools
+    container:
+      image: quay.io/devfile/universal-developer-image:ubi8-latest
+      memoryLimit: 4Gi
+      memoryRequest: 2Gi
+      cpuLimit: 2000m
+      cpuRequest: 500m
+      mountSources: true
+      sourceMapping: /projects
+      env:
+        - name: HOME
+          value: /home/user
+commands:
+  - id: install-opencode
+    exec:
+      component: tools
+      workingDir: /projects
+      label: Install OpenCode CLI
+      commandLine: |
+        set +e
+        export PATH="$HOME/.local/bin:$PATH"
+        if command -v opencode >/dev/null 2>&1; then
+          echo "opencode already installed: $(command -v opencode)"
+          exit 0
+        fi
+        mkdir -p "$HOME/.local/bin"
+        if curl -fsSL https://opencode.ai/v2/install | bash; then
+          command -v opencode && exit 0
+        fi
+        echo "WARN: opencode install failed; install later from the terminal"
+        exit 0
+  - id: configure-opencode
+    exec:
+      component: tools
+      workingDir: /projects
+      label: Configure OpenCode for LiteLLM
+      commandLine: |
+        set +e
+        mkdir -p "$HOME/.config/opencode"
+        if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
+          printf '%s\n' "$OPENCODE_CONFIG_CONTENT" > "$HOME/.config/opencode/opencode.json"
+          echo "Wrote OpenCode config from OPENCODE_CONFIG_CONTENT"
+        fi
+        if [ -f "$HOME/.git-credentials" ]; then
+          git config --global credential.helper store
+        fi
+        java -version 2>&1 | head -1 || true
+        mvn -version 2>&1 | head -1 || true
+        exit 0
+events:
+  postStart:
+    - install-opencode
+    - configure-opencode
