@@ -1,17 +1,11 @@
-FROM registry.access.redhat.com/ubi9/openjdk-17:latest AS builder
-USER root
-COPY --chown=185 . /project
-WORKDIR /project
-RUN mvn -B package -DskipTests -Dmaven.repo.local=/project/.m2
-
 FROM registry.access.redhat.com/ubi9/openjdk-17-runtime:latest
 ARG COMMIT_SHA=unknown
 ARG COMMIT_MSG=unknown
 ENV LANGUAGE='en_US:en'
-COPY --from=builder /project/target/quarkus-app/lib/ /deployments/lib/
-COPY --from=builder /project/target/quarkus-app/*.jar /deployments/
-COPY --from=builder /project/target/quarkus-app/app/ /deployments/app/
-COPY --from=builder /project/target/quarkus-app/quarkus/ /deployments/quarkus/
+COPY target/quarkus-app/lib/ /deployments/lib/
+COPY target/quarkus-app/*.jar /deployments/
+COPY target/quarkus-app/app/ /deployments/app/
+COPY target/quarkus-app/quarkus/ /deployments/quarkus/
 USER 0
 RUN printf '{"sha":"%s","message":"%s","date":"%s"}' "$COMMIT_SHA" "$COMMIT_MSG" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /deployments/revision.json && chmod 444 /deployments/revision.json
 USER 185
